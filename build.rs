@@ -116,8 +116,24 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    if let Some(name) = get_system_libcpp() {
-        println!("cargo:rustc-link-lib={name}");
+    println!("cargo:rerun-if-env-changed=CXXSTDLIB");
+    let stdlib = match env::var("CXXSTDLIB") {
+        Ok(name) if name.is_empty() => None,
+        Ok(name) => Some(name),
+        Err(env::VarError::NotPresent) => get_system_libcpp().map(str::to_owned),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(name) = stdlib {
+        let kind = if cfg!(feature = "static-cxx-stdlib") {
+            let archive = Path::new(&directory).join(format!("lib{name}.a"));
+            if archive.is_file() {
+                println!("cargo:rerun-if-changed={}", archive.display());
+            }
+            "static:-bundle="
+        } else {
+            ""
+        };
+        println!("cargo:rustc-link-lib={kind}{name}");
     }
 
     let include_dir = llvm_config("--includedir", &link_mode)?;
