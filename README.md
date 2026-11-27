@@ -23,7 +23,29 @@ This crate searches an `llvm-config` command on build and uses it to determine b
 
 The C API bindings are automatically generated at build time by discovering all MLIR C headers from the LLVM installation. This means the bindings will match whatever headers your LLVM build provides, even if it includes custom or out-of-tree dialects.
 
-### Using MLIR from main
+### Custom Link Manifests
+
+Set `MLIR_SYS_LINK_MANIFEST` to a UTF-8 file containing the complete ordered
+MLIR/LLVM library list and its system libraries. Each nonempty line is a Cargo
+link-library argument: `static=NAME` or `dylib=NAME`. Names are logical linker
+names, without a filename prefix or extension. For example, `static=MLIRIR`
+selects `libMLIRIR.a` on Unix or `MLIRIR.lib` with MSVC.
+
+The manifest replaces library discovery and `llvm-config --system-libs`.
+SDK version and header/library directories still come from `llvm-config`.
+The C++ standard library remains controlled separately by `CXXSTDLIB` and the
+`static-cxx-stdlib` feature; omit it from the manifest.
+
+Entry order and repetitions are preserved. Empty or malformed manifests and
+missing static archives are errors. Blank lines and surrounding whitespace are
+allowed. Comments, paths, linker options, and other link-library kinds are not
+supported. This option cannot be combined with `MLIR_SYS_LINK_SHARED=1`.
+
+Without the option, the existing static/shared SDK discovery is unchanged.
+Cargo watches the manifest, selected static archives, and SDK configuration
+environment variables for changes.
+
+### Using MLIR From Main
 
 To build against MLIR built from the main branch (or any non-release version), enable the `no-version-check` feature to skip the LLVM version validation:
 

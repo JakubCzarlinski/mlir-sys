@@ -16,6 +16,9 @@ const WRAPPER_NAME: &str = "wrapper.h";
 const MLIR_C_INCLUDE_DIRECTORY: &str = "mlir-c";
 
 const LLVM_MAJOR_VERSION: usize = 23;
+const LINK_MANIFEST_ENV: &str = "MLIR_SYS_LINK_MANIFEST";
+
+mod link_manifest;
 
 fn main() {
     if let Err(error) = run() {
@@ -26,7 +29,18 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
-    let link_mode = detect_link_mode();
+    println!("cargo:rerun-if-env-changed=MLIR_SYS_LINK_SHARED");
+    println!("cargo:rerun-if-env-changed=MLIR_SYS_{LLVM_MAJOR_VERSION}0_PREFIX");
+    println!("cargo:rerun-if-env-changed={LINK_MANIFEST_ENV}");
+    let manifest = env::var_os(LINK_MANIFEST_ENV);
+    let link_mode = if manifest.is_some() {
+        if env::var("MLIR_SYS_LINK_SHARED").as_deref() == Ok("1") {
+            return Err("MLIR_SYS_LINK_MANIFEST conflicts with MLIR_SYS_LINK_SHARED=1".into());
+        }
+        LinkMode::Static
+    } else {
+        detect_link_mode()
+    };
 
     if !cfg!(feature = "no-version-check") {
         let version = llvm_config("--version", &link_mode)?;
@@ -42,78 +56,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     let directory = llvm_config("--libdir", &link_mode)?;
     println!("cargo:rustc-link-search={directory}");
 
-    match link_mode {
-        LinkMode::Static => {
-            for entry in fs::read_dir(&directory)? {
-                if let Some(name) = entry?.path().file_name().and_then(OsStr::to_str)
-                    && (name.starts_with("libMLIR")
-                        || cfg!(target_env = "msvc")
-                            && name.starts_with("MLIR")
-                            && name != "MLIR-C.lib")
-                    && let Some(name) = parse_static_lib_name(name)
-                {
-                    println!("cargo:rustc-link-lib=static={name}");
-                }
-            }
-        }
-        LinkMode::Shared => {
-            // With shared LLVM, MLIR is a single shared library.
-            println!("cargo:rustc-link-lib=MLIR");
-            // The C API is in a separate shared library.
-            println!("cargo:rustc-link-lib=MLIR-C");
-        }
-    }
-
-    for name in llvm_config("--libnames", &link_mode)?.split(' ') {
-        let name = name.trim();
-
-        if name.is_empty() {
-            continue;
-        }
-
-        match link_mode {
-            LinkMode::Static => {
-                if let Some(name) = parse_static_lib_name(name) {
-                    println!("cargo:rustc-link-lib=static={name}");
-                }
-            }
-            LinkMode::Shared => {
-                if let Some(name) = parse_shared_lib_name(name) {
-                    println!("cargo:rustc-link-lib={name}");
-                }
-            }
-        }
-    }
-
-    for flag in llvm_config("--system-libs", &link_mode)?.split(' ') {
-        let flag = flag.trim().trim_start_matches("-l");
-
-        if flag.is_empty() {
-            continue;
-        }
-
-        if flag.starts_with('/') {
-            // llvm-config returns absolute paths for dynamically linked libraries.
-            let path = Path::new(flag);
-
-            println!(
-                "cargo:rustc-link-search={}",
-                path.parent().unwrap().display()
-            );
-            println!(
-                "cargo:rustc-link-lib={}",
-                path.file_stem()
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .trim_start_matches("lib")
-            );
-        } else {
-            println!(
-                "cargo:rustc-link-lib={}",
-                flag.strip_suffix(".lib").unwrap_or(flag)
-            );
-        }
+    if let Some(path) = manifest.as_deref() {
+        link_manifest(Path::new(path), Path::new(&directory))?;
+    } else {
+        link_sdk_libraries(&directory, &link_mode)?;
     }
 
     println!("cargo:rerun-if-env-changed=CXXSTDLIB");
@@ -150,6 +96,100 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn link_manifest(path: &Path, directory: &Path) -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed={}", path.display());
+    let contents =
+        fs::read_to_string(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let libraries =
+        link_manifest::parse(&contents).map_err(|error| format!("{}: {error}", path.display()))?;
+    let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    for library in &libraries {
+        if let link_manifest::Library::Static(name) = library {
+            let filename = if msvc {
+                format!("{name}.lib")
+            } else {
+                format!("lib{name}.a")
+            };
+            let archive = directory.join(filename);
+            if !archive.is_file() {
+                return Err(format!("static library not found: {}", archive.display()).into());
+            }
+            println!("cargo:rerun-if-changed={}", archive.display());
+        }
+    }
+    for library in libraries {
+        println!("cargo:rustc-link-lib={library}");
+    }
+    Ok(())
+}
+
+fn link_sdk_libraries(directory: &str, link_mode: &LinkMode) -> Result<(), Box<dyn Error>> {
+    match *link_mode {
+        LinkMode::Static => {
+            println!("cargo:rerun-if-changed={directory}");
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                if let Some(name) = entry.path().file_name().and_then(OsStr::to_str)
+                    && (name.starts_with("libMLIR")
+                        || cfg!(target_env = "msvc")
+                            && name.starts_with("MLIR")
+                            && name != "MLIR-C.lib")
+                    && let Some(name) = parse_static_lib_name(name)
+                {
+                    println!("cargo:rustc-link-lib=static={name}");
+                }
+            }
+            for name in llvm_config("--libnames", link_mode)?.split_whitespace() {
+                if let Some(name) = parse_static_lib_name(name) {
+                    println!("cargo:rustc-link-lib=static={name}");
+                }
+            }
+        }
+        LinkMode::Shared => {
+            println!("cargo:rustc-link-lib=MLIR");
+            println!("cargo:rustc-link-lib=MLIR-C");
+            for name in llvm_config("--libnames", link_mode)?.split_whitespace() {
+                if let Some(name) = parse_shared_lib_name(name) {
+                    println!("cargo:rustc-link-lib={name}");
+                }
+            }
+        }
+    }
+
+    for flag in llvm_config("--system-libs", link_mode)?.split(' ') {
+        let flag = flag.trim().trim_start_matches("-l");
+
+        if flag.is_empty() {
+            continue;
+        }
+
+        if flag.starts_with('/') {
+            // llvm-config returns absolute paths for dynamically linked libraries.
+            let path = Path::new(flag);
+
+            println!(
+                "cargo:rustc-link-search={}",
+                path.parent().unwrap().display()
+            );
+            println!(
+                "cargo:rustc-link-lib={}",
+                path.file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_start_matches("lib")
+            );
+        } else {
+            println!(
+                "cargo:rustc-link-lib={}",
+                flag.strip_suffix(".lib").unwrap_or(flag)
+            );
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum LinkMode {
     Static,
@@ -161,13 +201,12 @@ enum LinkMode {
 /// Checks in order:
 /// 1. `MLIR_SYS_LINK_SHARED=1` env var forces shared
 /// 2. Whether static libraries exist in the lib directory
-/// 3. Falls back to `llvm-config --shared-mode`
+/// 3. Checks for shared LLVM libraries
 fn detect_link_mode() -> LinkMode {
     if env::var("MLIR_SYS_LINK_SHARED").as_deref() == Ok("1") {
         return LinkMode::Shared;
     }
 
-    // Try static first — use --libnames which actually checks for libraries.
     if try_llvm_config("--libnames", "--link-static").is_ok() {
         return LinkMode::Static;
     }
@@ -243,10 +282,8 @@ fn run_command(mut command: Command) -> Result<String, Box<dyn Error>> {
 fn parse_static_lib_name(name: &str) -> Option<&str> {
     if let Some(name) = name.strip_prefix("lib") {
         name.strip_suffix(".a")
-    } else if let Some(name) = name.strip_suffix(".lib") {
-        Some(name)
     } else {
-        None
+        name.strip_suffix(".lib")
     }
 }
 
